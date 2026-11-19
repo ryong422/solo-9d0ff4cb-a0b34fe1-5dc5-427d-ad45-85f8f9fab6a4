@@ -37,7 +37,9 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 
 
 async def stats(client: httpx.AsyncClient) -> dict:
-    return (await client.get("/pool/stats")).json()
+    data = (await client.get("/pool/stats")).json()
+    # 新版响应同时包含只读池与写池，自测关注只读池
+    return data["read_pool"] if "read_pool" in data else data
 
 
 def server_count(where: str = "") -> int | None:
@@ -71,7 +73,7 @@ class Sampler:
     async def run(self) -> None:
         while not self._stop.is_set():
             try:
-                s = (await self.client.get("/pool/stats")).json()
+                s = await stats(self.client)
                 self.max_in_use = max(self.max_in_use, s["in_use"])
                 self.max_waiting = max(self.max_waiting, s["waiting"])
                 total = s["idle"] + s["in_use"] + s["cleaning"]

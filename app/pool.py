@@ -47,6 +47,10 @@ def _consume_task_exception(task: asyncio.Task) -> None:
 class PoolConfig:
     dsn: dict
     size: int = 4
+    # True：连接打开后强制会话级只读（default_transaction_read_only=on），
+    # 用于只读查询池；写路径使用 read_only=False 的独立连接池。
+    read_only: bool = True
+    application_name: str = "ro-api"
     connect_timeout: float = 5.0
     startup_retries: int = 60      # 启动时等待数据库就绪的重试次数
     retry_interval: float = 1.0
@@ -305,13 +309,16 @@ class AsyncPool:
             self._opened -= 1
 
     async def _connect(self) -> psycopg.AsyncConnection:
+        options = None
+        if self.cfg.read_only:
+            # 会话级只读：只读池中的连接永远无法执行写操作
+            options = "-c default_transaction_read_only=on"
         conn = await psycopg.AsyncConnection.connect(
             **self.cfg.dsn,
             autocommit=True,
-            application_name="ro-api",
+            application_name=self.cfg.application_name,
             connect_timeout=int(self.cfg.connect_timeout),
-            # 会话级只读：本 API 是只读查询服务
-            options="-c default_transaction_read_only=on",
+            options=options,
         )
         self._opened += 1
         return conn

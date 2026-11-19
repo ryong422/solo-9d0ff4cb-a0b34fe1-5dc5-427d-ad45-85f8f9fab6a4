@@ -21,6 +21,7 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 from pool import AcquireTimeoutError, AsyncPool, PoolClosedError, PoolConfig
+from imports import ImportService, router as items_router
 
 logging.basicConfig(
     level=logging.INFO,
@@ -79,33 +80,55 @@ class Burst(BaseModel):
 
 # ---------------------------------------------------------------- 应用装配
 
+def _dsn() -> dict:
+    return dict(
+        host=os.environ.get("PGHOST", "localhost"),
+        port=int(os.environ.get("PGPORT", "5432")),
+        dbname=os.environ.get("PGDATABASE", "demo"),
+        user=os.environ.get("PGUSER", "app"),
+        password=os.environ.get("PGPASSWORD", "app"),
+    )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # 只读池：连接强制会话级只读，服务所有查询接口
     pool = AsyncPool(PoolConfig(
         size=int(os.environ.get("POOL_SIZE", "4")),
-        dsn=dict(
-            host=os.environ.get("PGHOST", "localhost"),
-            port=int(os.environ.get("PGPORT", "5432")),
-            dbname=os.environ.get("PGDATABASE", "demo"),
-            user=os.environ.get("PGUSER", "app"),
-            password=os.environ.get("PGPASSWORD", "app"),
-        ),
+        dsn=_dsn(),
+        read_only=True,
+        application_name="ro-api",
     ))
     await pool.start()
     app.state.pool = pool
-    logger.info("pool ready: %s", await pool.stats())
+    # 写池：不做会话只读限制，仅供商品导入 / 自动编号写入使用，
+    # 与只读池隔离，避免写事务状态污染只读连接。
+    write_pool = AsyncPool(PoolConfig(
+        size=int(os.environ.get("WRITE_POOL_SIZE", "2")),
+        dsn=_dsn(),
+        read_only=False,
+        application_name="rw-api",
+    ))
+    await write_pool.start()
+    app.state.write_pool = write_pool
+    app.state.import_service = ImportService(write_pool)
+    logger.info("pools ready: read=%s write=%s",
+                await pool.stats(), await write_pool.stats())
     yield
+    await write_pool.close()
     await pool.close()
 
 
 app = FastAPI(
-    title="只读查询 API（带守护的连接池）",
+    title="商品库 API（只读连接池 + 历史商品批量导入）",
     description=(
         "多个应用共享有限的 PostgreSQL 连接。支持普通 / 延时 / 报错查询，"
+        "以及保留原编号的历史商品批量导入和自动编号写入；"
         "可在 /pool/stats 查看连接池在用数、等待数等指标。"
     ),
     lifespan=lifespan,
 )
+app.include_router(items_router)
 
 
 @app.exception_handler(AcquireTimeoutError)
@@ -262,9 +285,12 @@ async def query_error(request: Request, opts: ErrorQuery | None = None):
     return await _run_query(request, opts, run)
 
 
-@app.get("/pool/stats", summary="连接池指标（在用数、等待数等）")
+@app.get("/pool/stats", summary="连接池指标（只读池 + 写池）")
 async def pool_stats(request: Request):
-    return await request.app.state.pool.stats()
+    return {
+        "read_pool": await request.app.state.pool.stats(),
+        "write_pool": await request.app.state.write_pool.stats(),
+    }
 
 
 @app.post("/demo/burst", summary="演示：并发打满连接池，观察排队")
